@@ -18,7 +18,8 @@
       "telemetry_property": {
         "slug": "payments",
         "name": "Bill8:Payments Telemetry"
-      }
+      },
+      "exposure": "internal"
     }
   ]
 }
