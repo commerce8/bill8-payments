@@ -29,6 +29,20 @@ use uuid::Uuid;
 use crate::auth::AuthContext;
 use crate::handlers::AppState;
 
+/// The header a service caller uses to name the tenant it is acting for.
+///
+/// The platform tenancy contract: `x-sentin8-env-id` is replaced by the TLS
+/// context middleware from the Host mapping (the platform-plane host maps to
+/// the SYSTEM env), so a caller on a tenant's behalf must name the tenant
+/// explicitly on this header - the same one func, storage, cron and the CLI
+/// lane read.
+pub(crate) const TARGET_ENV_HEADER: &str = "x-sentin8-target-env-id";
+
+/// Pin the tenant onto an outbound ledger or risk request.
+fn with_tenant(builder: reqwest::RequestBuilder, env_id: Uuid) -> reqwest::RequestBuilder {
+    builder.header(TARGET_ENV_HEADER, env_id.to_string())
+}
+
 /// The screening outcome the charge engine acts on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChannelOutcome {
@@ -128,20 +142,23 @@ pub async fn screen(
         tracing::warn!("risk workload transport absent - failing closed");
         return Err("risk screening unavailable".into());
     };
-    let resp = client
-        .post(format!("{}/v1/screenings", state.config.bill8_risk_url))
-        .json(&bill8::risk::contracts::ScreenRequest {
-            charge_context: serde_json::json!({
-                "charge_id": charge_id,
-                "amount": req.amount,
-                "currency": req.currency,
-                "method": req.payment_method_id,
-                "actor": a.claims.sub,
+    let resp = with_tenant(
+        client
+            .post(format!("{}/v1/screenings", state.config.bill8_risk_url))
+            .json(&bill8::risk::contracts::ScreenRequest {
+                charge_context: serde_json::json!({
+                    "charge_id": charge_id,
+                    "amount": req.amount,
+                    "currency": req.currency,
+                    "method": req.payment_method_id,
+                    "actor": a.claims.sub,
+                }),
             }),
-        })
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
+        a.env_id(),
+    )
+    .send()
+    .await
+    .map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
         return Err(format!("screening HTTP {}", resp.status()));
     }
@@ -221,7 +238,7 @@ pub async fn route(
 /// does not carry one).
 pub async fn post_refund_to_ledger(
     state: &AppState,
-    _env_id: Uuid,
+    env_id: Uuid,
     req: &CreateRefundRequest,
     amount: Decimal,
     currency: &str,
@@ -232,27 +249,30 @@ pub async fn post_refund_to_ledger(
 
     // Resolve the legs through the ledger's public API - reverse the
     // charge's posting (debit connected_reserved, credit available).
-    let credit = resolve_platform_balance(state, client, "available").await?;
-    let debit = resolve_platform_balance(state, client, "connected_reserved").await?;
+    let credit = resolve_platform_balance(state, client, env_id, "available").await?;
+    let debit = resolve_platform_balance(state, client, env_id, "connected_reserved").await?;
 
-    let resp = client
-        .post(format!(
-            "{}/v1/balance-transactions",
-            state.config.bill8_ledger_url
-        ))
-        .json(&bill8::ledger::contracts::PostTransactionRequest {
-            debit_balance_id: debit,
-            credit_balance_id: credit,
-            amount: amount.to_string(),
-            currency: currency.to_string(),
-            transaction_type: "refund".into(),
-            source_type: Some("refund".into()),
-            source_id: Some(req.charge_id),
-            idempotency_key: req.idempotency_key.clone(),
-        })
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
+    let resp = with_tenant(
+        client
+            .post(format!(
+                "{}/v1/balance-transactions",
+                state.config.bill8_ledger_url
+            ))
+            .json(&bill8::ledger::contracts::PostTransactionRequest {
+                debit_balance_id: debit,
+                credit_balance_id: credit,
+                amount: amount.to_string(),
+                currency: currency.to_string(),
+                transaction_type: "refund".into(),
+                source_type: Some("refund".into()),
+                source_id: Some(req.charge_id),
+                idempotency_key: req.idempotency_key.clone(),
+            }),
+        env_id,
+    )
+    .send()
+    .await
+    .map_err(|e| e.to_string())?;
 
     if !resp.status().is_success() {
         return Err(format!("ledger HTTP {}", resp.status()));
@@ -268,7 +288,7 @@ pub async fn post_refund_to_ledger(
 /// (fee ≥ amount) is rejected pre-write.
 pub async fn post_split_to_ledger(
     state: &AppState,
-    _env_id: Uuid,
+    env_id: Uuid,
     req: &CreateChargeRequest,
     amount: Decimal,
 ) -> Result<Uuid, String> {
@@ -290,9 +310,9 @@ pub async fn post_split_to_ledger(
     let connected_amount = amount - fee;
 
     // Resolve the legs through the ledger's public API.
-    let payer = resolve_platform_balance(state, client, "available").await?;
-    let connected = resolve_platform_balance(state, client, "connected_reserved").await?;
-    let platform_fee = resolve_platform_balance(state, client, "platform_fee").await?;
+    let payer = resolve_platform_balance(state, client, env_id, "available").await?;
+    let connected = resolve_platform_balance(state, client, env_id, "connected_reserved").await?;
+    let platform_fee = resolve_platform_balance(state, client, env_id, "platform_fee").await?;
 
     // Post the batch as explicit legs: payer → connected for the
     // seller's share, payer → platform_fee for the fee. Each is a
@@ -300,6 +320,7 @@ pub async fn post_split_to_ledger(
     let connected_tx = post_ledger_leg(
         state,
         client,
+        env_id,
         payer,
         connected,
         connected_amount.to_string(),
@@ -315,6 +336,7 @@ pub async fn post_split_to_ledger(
         post_ledger_leg(
             state,
             client,
+            env_id,
             payer,
             platform_fee,
             fee.to_string(),
@@ -335,6 +357,7 @@ pub async fn post_split_to_ledger(
 async fn post_ledger_leg(
     state: &AppState,
     client: &reqwest::Client,
+    env_id: Uuid,
     debit: Uuid,
     credit: Uuid,
     amount: String,
@@ -343,24 +366,27 @@ async fn post_ledger_leg(
     source_id: Option<Uuid>,
     idempotency_key: Option<String>,
 ) -> Result<Uuid, String> {
-    let resp = client
-        .post(format!(
-            "{}/v1/balance-transactions",
-            state.config.bill8_ledger_url
-        ))
-        .json(&bill8::ledger::contracts::PostTransactionRequest {
-            debit_balance_id: debit,
-            credit_balance_id: credit,
-            amount,
-            currency: currency.to_string(),
-            transaction_type: kind.into(),
-            source_type: Some("charge".into()),
-            source_id,
-            idempotency_key,
-        })
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
+    let resp = with_tenant(
+        client
+            .post(format!(
+                "{}/v1/balance-transactions",
+                state.config.bill8_ledger_url
+            ))
+            .json(&bill8::ledger::contracts::PostTransactionRequest {
+                debit_balance_id: debit,
+                credit_balance_id: credit,
+                amount,
+                currency: currency.to_string(),
+                transaction_type: kind.into(),
+                source_type: Some("charge".into()),
+                source_id,
+                idempotency_key,
+            }),
+        env_id,
+    )
+    .send()
+    .await
+    .map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
         return Err(format!("ledger HTTP {}", resp.status()));
     }
@@ -377,13 +403,16 @@ async fn post_ledger_leg(
 async fn resolve_platform_balance(
     state: &AppState,
     client: &reqwest::Client,
+    env_id: Uuid,
     name: &str,
 ) -> Result<Uuid, String> {
-    let resp = client
-        .get(format!("{}/v1/balances", state.config.bill8_ledger_url))
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
+    let resp = with_tenant(
+        client.get(format!("{}/v1/balances", state.config.bill8_ledger_url)),
+        env_id,
+    )
+    .send()
+    .await
+    .map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
         return Err(format!("ledger balances HTTP {}", resp.status()));
     }
@@ -398,7 +427,7 @@ async fn resolve_platform_balance(
 
 pub async fn post_charge_to_ledger(
     state: &AppState,
-    _env_id: Uuid,
+    env_id: Uuid,
     req: &CreateChargeRequest,
     _amount: Decimal,
 ) -> Result<Uuid, String> {
@@ -408,27 +437,30 @@ pub async fn post_charge_to_ledger(
 
     // Resolve the platform's clearing balances through the ledger's
     // public API (debit the clearing, credit the platform available).
-    let debit = resolve_platform_balance(state, client, "available").await?;
-    let credit = resolve_platform_balance(state, client, "connected_reserved").await?;
+    let debit = resolve_platform_balance(state, client, env_id, "available").await?;
+    let credit = resolve_platform_balance(state, client, env_id, "connected_reserved").await?;
 
-    let resp = client
-        .post(format!(
-            "{}/v1/balance-transactions",
-            state.config.bill8_ledger_url
-        ))
-        .json(&bill8::ledger::contracts::PostTransactionRequest {
-            debit_balance_id: debit,
-            credit_balance_id: credit,
-            amount: req.amount.clone(),
-            currency: req.currency.clone(),
-            transaction_type: "charge".into(),
-            source_type: Some("charge".into()),
-            source_id: None,
-            idempotency_key: req.idempotency_key.clone(),
-        })
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
+    let resp = with_tenant(
+        client
+            .post(format!(
+                "{}/v1/balance-transactions",
+                state.config.bill8_ledger_url
+            ))
+            .json(&bill8::ledger::contracts::PostTransactionRequest {
+                debit_balance_id: debit,
+                credit_balance_id: credit,
+                amount: req.amount.clone(),
+                currency: req.currency.clone(),
+                transaction_type: "charge".into(),
+                source_type: Some("charge".into()),
+                source_id: None,
+                idempotency_key: req.idempotency_key.clone(),
+            }),
+        env_id,
+    )
+    .send()
+    .await
+    .map_err(|e| e.to_string())?;
 
     if !resp.status().is_success() {
         return Err(format!("ledger HTTP {}", resp.status()));
