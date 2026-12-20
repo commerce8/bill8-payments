@@ -41,7 +41,7 @@ pub async fn create_charge(
     headers: HeaderMap,
     Json(req): Json<CreateChargeRequest>,
 ) -> Result<Json<Charge>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -49,6 +49,10 @@ pub async fn create_charge(
         sentin8::shield::EvalTarget::new("bill8:payments:charges:write"),
     )
     .await?;
+
+    // The tenant this request is for: the caller's own env, or the tenant a
+    // service caller names on the platform tenancy contract.
+    let env_id = crate::auth::resolve_request_env(&a, &headers)?;
 
     let amount: Decimal = req.amount.parse().map_err(|_| {
         (
@@ -61,7 +65,7 @@ pub async fn create_charge(
     }
 
     let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id())
+    set_tenant_context(&mut conn, env_id)
         .await
         .map_err(err_db)?;
 
@@ -70,14 +74,14 @@ pub async fn create_charge(
         if let Ok(Some(row)) = sqlx::query(
             "SELECT id FROM payments.charges WHERE env_id = $1 AND idempotency_key = $2",
         )
-        .bind(a.env_id())
+        .bind(env_id)
         .bind(key)
         .fetch_optional(&mut *conn)
         .await
         {
             let id: Uuid = row.get("id");
             conn.commit().await.map_err(err_db)?;
-            return get_charge_row(&state, a.env_id(), id).await;
+            return get_charge_row(&state, env_id, id).await;
         }
     }
 
@@ -95,7 +99,7 @@ pub async fn create_charge(
            VALUES ($1, $2, $3, $4, $5, $6, 0, $7, 'pending', NULL, $8)"#,
     )
     .bind(charge_id)
-    .bind(a.env_id())
+    .bind(env_id)
     .bind(req.customer_id)
     .bind(req.payment_method_id)
     .bind(req.payment_intent_id)
@@ -111,7 +115,7 @@ pub async fn create_charge(
     // The screening context carries the charge reference (payload
     // completeness, §4.14): a review resolution can complete THIS
     // charge without any cross-service table read.
-    let screen = crate::channels::screen(&state, &a, &req, charge_id).await;
+    let screen = crate::channels::screen(&state, &a, env_id, &req, charge_id).await;
     match screen {
         Ok(ChannelOutcome::Allow) => {}
         Ok(ChannelOutcome::Review) => {
@@ -119,7 +123,7 @@ pub async fn create_charge(
             // (no money moved) - the risk service's resolution event
             // completes or fails it (consumers::resolve_held_charge).
             conn.commit().await.map_err(err_db)?;
-            return get_charge_row(&state, a.env_id(), charge_id).await;
+            return get_charge_row(&state, env_id, charge_id).await;
         }
         Err(_) => {
             // Fail-closed: a screening error is a block, never an allow.
@@ -132,13 +136,13 @@ pub async fn create_charge(
             .await
             .map_err(err_db)?;
             conn.commit().await.map_err(err_db)?;
-            return get_charge_row(&state, a.env_id(), charge_id).await;
+            return get_charge_row(&state, env_id, charge_id).await;
         }
     }
 
     // ── Step 2: channel routing + authorize/capture. Routing errors map
     // to 502 (the routing layer returns plain String errors).
-    let channel = route(&state, &a, &req).await.map_err(|e| {
+    let channel = route(&state, env_id, &req).await.map_err(|e| {
         (
             StatusCode::BAD_GATEWAY,
             format!("channel routing failed: {e}"),
@@ -171,7 +175,7 @@ pub async fn create_charge(
             r#"INSERT INTO payments.challenges (env_id, payment_intent_id, token, expires_at)
                VALUES ($1, $2, $3, now() + interval '15 minutes')"#,
         )
-        .bind(a.env_id())
+        .bind(env_id)
         .bind(req.payment_intent_id.unwrap_or(charge_id))
         .bind(&handback)
         .execute(&mut *conn)
@@ -182,14 +186,14 @@ pub async fn create_charge(
             r#"INSERT INTO payments.outbox (env_id, event_type, payload)
                VALUES ($1, 'bill8:payments:intent:action_required', $2)"#,
         )
-        .bind(a.env_id())
+        .bind(env_id)
         .bind(serde_json::json!({ "charge_id": charge_id, "handback": handback }))
         .execute(&mut *conn)
         .await
         .map_err(err_db)?;
 
         conn.commit().await.map_err(err_db)?;
-        let charge = get_charge_row(&state, a.env_id(), charge_id).await?.0;
+        let charge = get_charge_row(&state, env_id, charge_id).await?.0;
         return Ok(Json(charge));
     }
 
@@ -199,7 +203,7 @@ pub async fn create_charge(
     // (on_behalf_of + application_fee_amount) posts ONE atomic three-leg
     // batch (PAY-14 / LED-6).
     let tx_ref = if req.on_behalf_of.is_some() || req.application_fee_amount.is_some() {
-        crate::channels::post_split_to_ledger(&state, a.env_id(), &req, amount)
+        crate::channels::post_split_to_ledger(&state, env_id, &req, amount)
             .await
             .map_err(|e| {
                 (
@@ -208,7 +212,7 @@ pub async fn create_charge(
                 )
             })?
     } else {
-        crate::channels::post_charge_to_ledger(&state, a.env_id(), &req, amount)
+        crate::channels::post_charge_to_ledger(&state, env_id, &req, amount)
             .await
             .map_err(|e| {
                 (
@@ -237,7 +241,7 @@ pub async fn create_charge(
             .and_then(|s| s.parse::<Decimal>().ok()),
     )
     .bind(charge_id)
-    .bind(a.env_id())
+    .bind(env_id)
     .fetch_one(&mut *conn)
     .await
     .map_err(err_db)?;
@@ -247,7 +251,7 @@ pub async fn create_charge(
         r#"INSERT INTO payments.outbox (env_id, event_type, payload)
            VALUES ($1, 'bill8:payments:charge:succeeded', $2)"#,
     )
-    .bind(a.env_id())
+    .bind(env_id)
     .bind(serde_json::json!({
         "charge_id": charge_id,
         "amount": req.amount,
@@ -263,7 +267,7 @@ pub async fn create_charge(
     let charge = row_to_charge(&row);
     emit_event(
         &state.pool,
-        a.env_id(),
+        env_id,
         "bill8:payments:charge:succeeded",
         serde_json::json!({ "charge_id": charge_id }),
     )
@@ -290,7 +294,7 @@ pub async fn list_charges(
     headers: HeaderMap,
     Query(q): Query<ListChargesQuery>,
 ) -> Result<Json<Vec<Charge>>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -299,8 +303,12 @@ pub async fn list_charges(
     )
     .await?;
 
+    // The tenant this request is for: the caller's own env, or the tenant a
+    // service caller names on the platform tenancy contract.
+    let env_id = crate::auth::resolve_request_env(&a, &headers)?;
+
     let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id())
+    set_tenant_context(&mut conn, env_id)
         .await
         .map_err(err_db)?;
 
@@ -336,7 +344,7 @@ pub async fn get_charge(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Charge>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -344,7 +352,11 @@ pub async fn get_charge(
         sentin8::shield::EvalTarget::new("bill8:payments:charges:read"),
     )
     .await?;
-    get_charge_row(&state, a.env_id(), id).await
+
+    // The tenant this request is for: the caller's own env, or the tenant a
+    // service caller names on the platform tenancy contract.
+    let env_id = crate::auth::resolve_request_env(&a, &headers)?;
+    get_charge_row(&state, env_id, id).await
 }
 
 pub(crate) async fn get_charge_row(

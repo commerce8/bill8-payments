@@ -33,7 +33,7 @@ pub async fn list_channels(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<Channel>>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -42,8 +42,12 @@ pub async fn list_channels(
     )
     .await?;
 
+    // The tenant this request is for: the caller's own env, or the tenant a
+    // service caller names on the platform tenancy contract.
+    let env_id = crate::auth::resolve_request_env(&a, &headers)?;
+
     let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id())
+    set_tenant_context(&mut conn, env_id)
         .await
         .map_err(err_db)?;
 
@@ -89,7 +93,7 @@ pub async fn create_routing_rule(
     headers: HeaderMap,
     Json(req): Json<CreateRoutingRuleRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -98,8 +102,12 @@ pub async fn create_routing_rule(
     )
     .await?;
 
+    // The tenant this request is for: the caller's own env, or the tenant a
+    // service caller names on the platform tenancy contract.
+    let env_id = crate::auth::resolve_request_env(&a, &headers)?;
+
     let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id())
+    set_tenant_context(&mut conn, env_id)
         .await
         .map_err(err_db)?;
 
@@ -109,7 +117,7 @@ pub async fn create_routing_rule(
            VALUES ($1, $2, $3, $4, $5, $6)"#,
     )
     .bind(id)
-    .bind(a.env_id())
+    .bind(env_id)
     .bind(req.priority)
     .bind(req.method_type.as_deref())
     .bind(req.region.as_deref())
@@ -159,7 +167,7 @@ pub async fn method_catalog(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<MethodCatalogEntry>>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -168,8 +176,12 @@ pub async fn method_catalog(
     )
     .await?;
 
+    // The tenant this request is for: the caller's own env, or the tenant a
+    // service caller names on the platform tenancy contract.
+    let env_id = crate::auth::resolve_request_env(&a, &headers)?;
+
     let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id())
+    set_tenant_context(&mut conn, env_id)
         .await
         .map_err(err_db)?;
 
@@ -229,7 +241,7 @@ pub async fn sca_handback(
     Path(intent_id): Path<Uuid>,
     Json(req): Json<HandbackRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -238,8 +250,12 @@ pub async fn sca_handback(
     )
     .await?;
 
+    // The tenant this request is for: the caller's own env, or the tenant a
+    // service caller names on the platform tenancy contract.
+    let env_id = crate::auth::resolve_request_env(&a, &headers)?;
+
     let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id())
+    set_tenant_context(&mut conn, env_id)
         .await
         .map_err(err_db)?;
 
@@ -273,7 +289,7 @@ pub async fn sca_handback(
            FROM payments.charges WHERE env_id = $1 AND payment_intent_id = $2 AND status = 'pending'
            FOR UPDATE"#,
     )
-    .bind(a.env_id())
+    .bind(env_id)
     .bind(intent_id)
     .fetch_optional(&mut *conn)
     .await
@@ -310,9 +326,9 @@ pub async fn sca_handback(
         .parse()
         .map_err(|_| (StatusCode::BAD_REQUEST, "stored amount unreadable".into()))?;
     let tx_ref = if on_behalf_of.is_some() || application_fee.is_some() {
-        crate::channels::post_split_to_ledger(&state, a.env_id(), &charge_req, amount_dec).await
+        crate::channels::post_split_to_ledger(&state, env_id, &charge_req, amount_dec).await
     } else {
-        crate::channels::post_charge_to_ledger(&state, a.env_id(), &charge_req, amount_dec).await
+        crate::channels::post_charge_to_ledger(&state, env_id, &charge_req, amount_dec).await
     }
     .map_err(|e| {
         (
@@ -336,7 +352,7 @@ pub async fn sca_handback(
         r#"INSERT INTO payments.outbox (env_id, event_type, payload)
            VALUES ($1, 'bill8:payments:charge:succeeded', $2)"#,
     )
-    .bind(a.env_id())
+    .bind(env_id)
     .bind(serde_json::json!({ "charge_id": charge_id, "amount": amount_str, "currency": currency }))
     .execute(&mut *conn)
     .await
@@ -372,7 +388,7 @@ pub async fn set_channel_config(
     headers: HeaderMap,
     Json(req): Json<SetChannelConfigRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -381,8 +397,12 @@ pub async fn set_channel_config(
     )
     .await?;
 
+    // The tenant this request is for: the caller's own env, or the tenant a
+    // service caller names on the platform tenancy contract.
+    let env_id = crate::auth::resolve_request_env(&a, &headers)?;
+
     let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id())
+    set_tenant_context(&mut conn, env_id)
         .await
         .map_err(err_db)?;
 
@@ -391,7 +411,7 @@ pub async fn set_channel_config(
            VALUES ($1, $2)
            ON CONFLICT (env_id) DO UPDATE SET default_channel = EXCLUDED.default_channel, updated_at = now()"#,
     )
-    .bind(a.env_id())
+    .bind(env_id)
     .bind(req.default_channel)
     .execute(&mut *conn)
     .await
@@ -401,7 +421,7 @@ pub async fn set_channel_config(
         r#"INSERT INTO payments.outbox (env_id, event_type, payload)
            VALUES ($1, 'bill8:payments:channel:updated', $2)"#,
     )
-    .bind(a.env_id())
+    .bind(env_id)
     .bind(serde_json::json!({ "default_channel": req.default_channel }))
     .execute(&mut *conn)
     .await
@@ -426,7 +446,7 @@ pub async fn get_channel_config(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -435,13 +455,17 @@ pub async fn get_channel_config(
     )
     .await?;
 
+    // The tenant this request is for: the caller's own env, or the tenant a
+    // service caller names on the platform tenancy contract.
+    let env_id = crate::auth::resolve_request_env(&a, &headers)?;
+
     let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id())
+    set_tenant_context(&mut conn, env_id)
         .await
         .map_err(err_db)?;
 
     let row = sqlx::query("SELECT default_channel FROM payments.channel_configs WHERE env_id = $1")
-        .bind(a.env_id())
+        .bind(env_id)
         .fetch_optional(&mut *conn)
         .await
         .map_err(err_db)?

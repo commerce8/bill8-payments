@@ -133,6 +133,7 @@ impl ChannelAdapter for SimulationAdapter {
 pub async fn screen(
     state: &AppState,
     a: &AuthContext,
+    env_id: Uuid,
     req: &CreateChargeRequest,
     charge_id: Uuid,
 ) -> Result<ChannelOutcome, String> {
@@ -154,7 +155,7 @@ pub async fn screen(
                     "actor": a.claims.sub,
                 }),
             }),
-        a.env_id(),
+        env_id,
     )
     .send()
     .await
@@ -180,18 +181,18 @@ pub async fn screen(
 /// the dispatch without touching this routing core.
 pub async fn route(
     state: &AppState,
-    a: &AuthContext,
+    env_id: Uuid,
     req: &CreateChargeRequest,
 ) -> Result<Option<Uuid>, String> {
     let mut conn = state.pool.acquire().await.map_err(|e| e.to_string())?;
-    crate::handlers::set_tenant_context(&mut conn, a.env_id())
+    crate::handlers::set_tenant_context(&mut conn, env_id)
         .await
         .map_err(|e| e.to_string())?;
 
     // Default channel when no rule matches.
     let default =
         sqlx::query("SELECT default_channel FROM payments.channel_configs WHERE env_id = $1")
-            .bind(a.env_id())
+            .bind(env_id)
             .fetch_optional(&mut *conn)
             .await
             .map_err(|e| e.to_string())?
@@ -207,7 +208,7 @@ pub async fn route(
            WHERE env_id = $1 AND enabled
            ORDER BY priority ASC LIMIT 1"#,
     )
-    .bind(a.env_id())
+    .bind(env_id)
     .fetch_optional(&mut *conn)
     .await
     .map_err(|e| e.to_string())?

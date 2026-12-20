@@ -32,7 +32,7 @@ pub async fn create_customer(
     headers: HeaderMap,
     Json(req): Json<CreateCustomerRequest>,
 ) -> Result<Json<Customer>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -41,8 +41,12 @@ pub async fn create_customer(
     )
     .await?;
 
+    // The tenant this request is for: the caller's own env, or the tenant a
+    // service caller names on the platform tenancy contract.
+    let env_id = crate::auth::resolve_request_env(&a, &headers)?;
+
     let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id())
+    set_tenant_context(&mut conn, env_id)
         .await
         .map_err(err_db)?;
 
@@ -53,7 +57,7 @@ pub async fn create_customer(
            RETURNING id, env_id, display_name, email, status, sentin8_auth_user_id, created_at"#,
     )
     .bind(id)
-    .bind(a.env_id())
+    .bind(env_id)
     .bind(&req.display_name)
     .bind(req.email.as_deref())
     .bind(a.claims.sentin8_auth_user_uuid())
@@ -65,7 +69,7 @@ pub async fn create_customer(
         r#"INSERT INTO payments.outbox (env_id, event_type, payload)
            VALUES ($1, 'bill8:payments:customer:created', $2)"#,
     )
-    .bind(a.env_id())
+    .bind(env_id)
     .bind(serde_json::json!({ "customer_id": id, "display_name": req.display_name }))
     .execute(&mut *conn)
     .await
@@ -76,7 +80,7 @@ pub async fn create_customer(
     let customer = row_to_customer(&row);
     emit_event(
         &state.pool,
-        a.env_id(),
+        env_id,
         "bill8:payments:customer:created",
         serde_json::json!({ "customer_id": id }),
     )
@@ -99,7 +103,7 @@ pub async fn list_customers(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<Customer>>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -108,8 +112,12 @@ pub async fn list_customers(
     )
     .await?;
 
+    // The tenant this request is for: the caller's own env, or the tenant a
+    // service caller names on the platform tenancy contract.
+    let env_id = crate::auth::resolve_request_env(&a, &headers)?;
+
     let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id())
+    set_tenant_context(&mut conn, env_id)
         .await
         .map_err(err_db)?;
 

@@ -35,7 +35,7 @@ pub async fn create_dispute(
     headers: HeaderMap,
     Json(body): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -43,6 +43,10 @@ pub async fn create_dispute(
         sentin8::shield::EvalTarget::new("bill8:payments:disputes:write"),
     )
     .await?;
+
+    // The tenant this request is for: the caller's own env, or the tenant a
+    // service caller names on the platform tenancy contract.
+    let env_id = crate::auth::resolve_request_env(&a, &headers)?;
 
     let charge_id: Uuid = body["charge_id"]
         .as_str()
@@ -61,7 +65,7 @@ pub async fn create_dispute(
     })?;
 
     let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id())
+    set_tenant_context(&mut conn, env_id)
         .await
         .map_err(err_db)?;
 
@@ -71,7 +75,7 @@ pub async fn create_dispute(
            VALUES ($1, $2, $3, $4, $5, 'needs_response')"#,
     )
     .bind(id)
-    .bind(a.env_id())
+    .bind(env_id)
     .bind(charge_id)
     .bind(amount)
     .bind(&reason)
@@ -92,7 +96,7 @@ pub async fn create_dispute(
         r#"INSERT INTO payments.outbox (env_id, event_type, payload)
            VALUES ($1, 'bill8:payments:dispute:created', $2)"#,
     )
-    .bind(a.env_id())
+    .bind(env_id)
     .bind(serde_json::json!({ "dispute_id": id, "charge_id": charge_id }))
     .execute(&mut *conn)
     .await
@@ -119,7 +123,7 @@ pub async fn list_disputes(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<serde_json::Value>>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -128,8 +132,12 @@ pub async fn list_disputes(
     )
     .await?;
 
+    // The tenant this request is for: the caller's own env, or the tenant a
+    // service caller names on the platform tenancy contract.
+    let env_id = crate::auth::resolve_request_env(&a, &headers)?;
+
     let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id())
+    set_tenant_context(&mut conn, env_id)
         .await
         .map_err(err_db)?;
 
@@ -173,7 +181,7 @@ pub async fn submit_evidence(
     Path(id): Path<Uuid>,
     Json(req): Json<SubmitEvidenceRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -182,8 +190,12 @@ pub async fn submit_evidence(
     )
     .await?;
 
+    // The tenant this request is for: the caller's own env, or the tenant a
+    // service caller names on the platform tenancy contract.
+    let env_id = crate::auth::resolve_request_env(&a, &headers)?;
+
     let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id())
+    set_tenant_context(&mut conn, env_id)
         .await
         .map_err(err_db)?;
 
@@ -231,7 +243,7 @@ pub async fn resolve_dispute(
     Path(id): Path<Uuid>,
     Json(req): Json<ResolveDisputeRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -239,6 +251,10 @@ pub async fn resolve_dispute(
         sentin8::shield::EvalTarget::new("bill8:payments:disputes:write"),
     )
     .await?;
+
+    // The tenant this request is for: the caller's own env, or the tenant a
+    // service caller names on the platform tenancy contract.
+    let env_id = crate::auth::resolve_request_env(&a, &headers)?;
 
     if req.outcome != "won" && req.outcome != "lost" {
         return Err((
@@ -248,7 +264,7 @@ pub async fn resolve_dispute(
     }
 
     let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id())
+    set_tenant_context(&mut conn, env_id)
         .await
         .map_err(err_db)?;
 
@@ -282,20 +298,15 @@ pub async fn resolve_dispute(
             amount: Some(amount.to_string()),
             idempotency_key: Some(format!("dispute-{id}")),
         };
-        let tx_ref = crate::channels::post_refund_to_ledger(
-            &state,
-            a.env_id(),
-            &refund_req,
-            amount,
-            &currency,
-        )
-        .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("clawback posting failed: {e}"),
-            )
-        })?;
+        let tx_ref =
+            crate::channels::post_refund_to_ledger(&state, env_id, &refund_req, amount, &currency)
+                .await
+                .map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("clawback posting failed: {e}"),
+                    )
+                })?;
         let _ = tx_ref;
         sqlx::query(
             "UPDATE payments.charges SET status = 'succeeded', resource_version = resource_version + 1 WHERE id = $1",
@@ -310,7 +321,7 @@ pub async fn resolve_dispute(
         r#"INSERT INTO payments.outbox (env_id, event_type, payload)
            VALUES ($1, 'bill8:payments:dispute:closed', $2)"#,
     )
-    .bind(a.env_id())
+    .bind(env_id)
     .bind(serde_json::json!({ "dispute_id": id, "charge_id": charge_id, "outcome": req.outcome }))
     .execute(&mut *conn)
     .await

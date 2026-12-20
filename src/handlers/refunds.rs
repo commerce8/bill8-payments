@@ -36,7 +36,7 @@ pub async fn create_refund(
     headers: HeaderMap,
     Json(req): Json<CreateRefundRequest>,
 ) -> Result<Json<Refund>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -45,8 +45,12 @@ pub async fn create_refund(
     )
     .await?;
 
+    // The tenant this request is for: the caller's own env, or the tenant a
+    // service caller names on the platform tenancy contract.
+    let env_id = crate::auth::resolve_request_env(&a, &headers)?;
+
     let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id())
+    set_tenant_context(&mut conn, env_id)
         .await
         .map_err(err_db)?;
 
@@ -55,14 +59,14 @@ pub async fn create_refund(
         if let Ok(Some(row)) = sqlx::query(
             "SELECT id FROM payments.refunds WHERE env_id = $1 AND idempotency_key = $2",
         )
-        .bind(a.env_id())
+        .bind(env_id)
         .bind(key)
         .fetch_optional(&mut *conn)
         .await
         {
             let id: Uuid = row.get("id");
             conn.commit().await.map_err(err_db)?;
-            return get_refund_row(&state, a.env_id(), id).await;
+            return get_refund_row(&state, env_id, id).await;
         }
     }
 
@@ -117,15 +121,14 @@ pub async fn create_refund(
         .await
         .map(|r| r.get("currency"))
         .map_err(err_db)?;
-    let tx_ref =
-        crate::channels::post_refund_to_ledger(&state, a.env_id(), &req, amount, &currency)
-            .await
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("ledger reversal failed: {e}"),
-                )
-            })?;
+    let tx_ref = crate::channels::post_refund_to_ledger(&state, env_id, &req, amount, &currency)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("ledger reversal failed: {e}"),
+            )
+        })?;
 
     let refund_id = Uuid::new_v4();
     let row = sqlx::query(
@@ -134,7 +137,7 @@ pub async fn create_refund(
            RETURNING id, charge_id, amount, status, balance_transaction_id, created_at"#,
     )
     .bind(refund_id)
-    .bind(a.env_id())
+    .bind(env_id)
     .bind(req.charge_id)
     .bind(amount)
     .bind(tx_ref)
@@ -165,7 +168,7 @@ pub async fn create_refund(
         r#"INSERT INTO payments.outbox (env_id, event_type, payload)
            VALUES ($1, 'bill8:payments:refund:created', $2)"#,
     )
-    .bind(a.env_id())
+    .bind(env_id)
     .bind(serde_json::json!({ "refund_id": refund_id, "charge_id": req.charge_id, "amount": amount.to_string() }))
     .execute(&mut *conn)
     .await
@@ -190,7 +193,7 @@ pub async fn list_refunds(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<Refund>>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -199,8 +202,12 @@ pub async fn list_refunds(
     )
     .await?;
 
+    // The tenant this request is for: the caller's own env, or the tenant a
+    // service caller names on the platform tenancy contract.
+    let env_id = crate::auth::resolve_request_env(&a, &headers)?;
+
     let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id())
+    set_tenant_context(&mut conn, env_id)
         .await
         .map_err(err_db)?;
 

@@ -61,7 +61,7 @@ pub async fn create_token(
     headers: HeaderMap,
     Json(req): Json<CreateTokenRequest>,
 ) -> Result<Json<TokenResponse>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -70,8 +70,12 @@ pub async fn create_token(
     )
     .await?;
 
+    // The tenant this request is for: the caller's own env, or the tenant a
+    // service caller names on the platform tenancy contract.
+    let env_id = crate::auth::resolve_request_env(&a, &headers)?;
+
     let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id())
+    set_tenant_context(&mut conn, env_id)
         .await
         .map_err(err_db)?;
 
@@ -95,7 +99,7 @@ pub async fn create_token(
            VALUES ($1, $2, $3, $4, $5)"#,
     )
     .bind(id)
-    .bind(a.env_id())
+    .bind(env_id)
     .bind(&token_value)
     .bind(req.payment_method_id)
     .bind(expires_at)
@@ -107,7 +111,7 @@ pub async fn create_token(
         r#"INSERT INTO payments.outbox (env_id, event_type, payload)
            VALUES ($1, 'bill8:payments:token:created', $2)"#,
     )
-    .bind(a.env_id())
+    .bind(env_id)
     .bind(serde_json::json!({ "token_id": id }))
     .execute(&mut *conn)
     .await
@@ -117,7 +121,7 @@ pub async fn create_token(
 
     emit_event(
         &state.pool,
-        a.env_id(),
+        env_id,
         "bill8:payments:token:created",
         serde_json::json!({ "token_id": id }),
     )
@@ -148,7 +152,7 @@ pub async fn consume_token(
     headers: HeaderMap,
     Path(token_value): Path<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -157,8 +161,12 @@ pub async fn consume_token(
     )
     .await?;
 
+    // The tenant this request is for: the caller's own env, or the tenant a
+    // service caller names on the platform tenancy contract.
+    let env_id = crate::auth::resolve_request_env(&a, &headers)?;
+
     let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id())
+    set_tenant_context(&mut conn, env_id)
         .await
         .map_err(err_db)?;
 

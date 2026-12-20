@@ -41,7 +41,7 @@ pub async fn create_payment_intent(
     headers: HeaderMap,
     Json(req): Json<CreatePaymentIntentRequest>,
 ) -> Result<Json<PaymentIntent>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -49,6 +49,10 @@ pub async fn create_payment_intent(
         sentin8::shield::EvalTarget::new("bill8:payments:intents:write"),
     )
     .await?;
+
+    // The tenant this request is for: the caller's own env, or the tenant a
+    // service caller names on the platform tenancy contract.
+    let env_id = crate::auth::resolve_request_env(&a, &headers)?;
 
     let amount: Decimal = req.amount.parse().map_err(|_| {
         (
@@ -61,7 +65,7 @@ pub async fn create_payment_intent(
     }
 
     let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id())
+    set_tenant_context(&mut conn, env_id)
         .await
         .map_err(err_db)?;
 
@@ -70,14 +74,14 @@ pub async fn create_payment_intent(
         if let Ok(Some(row)) = sqlx::query(
             "SELECT id FROM payments.payment_intents WHERE env_id = $1 AND idempotency_key = $2",
         )
-        .bind(a.env_id())
+        .bind(env_id)
         .bind(key)
         .fetch_optional(&mut *conn)
         .await
         {
             let id: Uuid = row.get("id");
             conn.commit().await.map_err(err_db)?;
-            return Ok(Json(get_intent_row(&state, a.env_id(), id).await?));
+            return Ok(Json(get_intent_row(&state, env_id, id).await?));
         }
     }
 
@@ -88,7 +92,7 @@ pub async fn create_payment_intent(
            VALUES ($1, $2, $3, $4, $5, $6, $7)"#,
     )
     .bind(id)
-    .bind(a.env_id())
+    .bind(env_id)
     .bind(req.customer_id)
     .bind(req.payment_method_id)
     .bind(amount)
@@ -102,14 +106,14 @@ pub async fn create_payment_intent(
         r#"INSERT INTO payments.outbox (env_id, event_type, payload)
            VALUES ($1, 'bill8:payments:intent:created', $2)"#,
     )
-    .bind(a.env_id())
+    .bind(env_id)
     .bind(serde_json::json!({ "intent_id": id, "amount": req.amount, "currency": req.currency }))
     .execute(&mut *conn)
     .await
     .map_err(err_db)?;
 
     conn.commit().await.map_err(err_db)?;
-    Ok(Json(get_intent_row(&state, a.env_id(), id).await?))
+    Ok(Json(get_intent_row(&state, env_id, id).await?))
 }
 
 /// `GET /v1/payment-intents` - list intents for the env.
@@ -127,7 +131,7 @@ pub async fn list_payment_intents(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<PaymentIntent>>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -136,8 +140,12 @@ pub async fn list_payment_intents(
     )
     .await?;
 
+    // The tenant this request is for: the caller's own env, or the tenant a
+    // service caller names on the platform tenancy contract.
+    let env_id = crate::auth::resolve_request_env(&a, &headers)?;
+
     let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id())
+    set_tenant_context(&mut conn, env_id)
         .await
         .map_err(err_db)?;
 
@@ -172,7 +180,7 @@ pub async fn confirm_payment_intent(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Json<PaymentIntent>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -181,8 +189,12 @@ pub async fn confirm_payment_intent(
     )
     .await?;
 
+    // The tenant this request is for: the caller's own env, or the tenant a
+    // service caller names on the platform tenancy contract.
+    let env_id = crate::auth::resolve_request_env(&a, &headers)?;
+
     let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id())
+    set_tenant_context(&mut conn, env_id)
         .await
         .map_err(err_db)?;
 
@@ -194,7 +206,7 @@ pub async fn confirm_payment_intent(
          RETURNING id",
     )
     .bind(id)
-    .bind(a.env_id())
+    .bind(env_id)
     .fetch_optional(&mut *conn)
     .await
     .map_err(err_db)?
@@ -206,14 +218,14 @@ pub async fn confirm_payment_intent(
         r#"INSERT INTO payments.outbox (env_id, event_type, payload)
            VALUES ($1, 'bill8:payments:intent:updated', $2)"#,
     )
-    .bind(a.env_id())
+    .bind(env_id)
     .bind(serde_json::json!({ "intent_id": id, "status": "processing" }))
     .execute(&mut *conn)
     .await
     .map_err(err_db)?;
 
     conn.commit().await.map_err(err_db)?;
-    Ok(Json(get_intent_row(&state, a.env_id(), id).await?))
+    Ok(Json(get_intent_row(&state, env_id, id).await?))
 }
 
 /// `POST /v1/setup-intents` - save a method for later use (no charge).
@@ -233,7 +245,7 @@ pub async fn create_setup_intent(
     headers: HeaderMap,
     Json(req): Json<CreateSetupIntentRequest>,
 ) -> Result<Json<SetupIntent>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -242,8 +254,12 @@ pub async fn create_setup_intent(
     )
     .await?;
 
+    // The tenant this request is for: the caller's own env, or the tenant a
+    // service caller names on the platform tenancy contract.
+    let env_id = crate::auth::resolve_request_env(&a, &headers)?;
+
     let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id())
+    set_tenant_context(&mut conn, env_id)
         .await
         .map_err(err_db)?;
 
@@ -254,7 +270,7 @@ pub async fn create_setup_intent(
            VALUES ($1, $2, $3, $4, $5)"#,
     )
     .bind(id)
-    .bind(a.env_id())
+    .bind(env_id)
     .bind(req.customer_id)
     .bind(req.payment_method_id)
     .bind(req.idempotency_key.as_deref())
@@ -266,7 +282,7 @@ pub async fn create_setup_intent(
         r#"INSERT INTO payments.outbox (env_id, event_type, payload)
            VALUES ($1, 'bill8:payments:setup_intent:created', $2)"#,
     )
-    .bind(a.env_id())
+    .bind(env_id)
     .bind(serde_json::json!({ "setup_intent_id": id, "customer_id": req.customer_id }))
     .execute(&mut *conn)
     .await
@@ -300,7 +316,7 @@ pub async fn list_setup_intents(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<SetupIntent>>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -309,8 +325,12 @@ pub async fn list_setup_intents(
     )
     .await?;
 
+    // The tenant this request is for: the caller's own env, or the tenant a
+    // service caller names on the platform tenancy contract.
+    let env_id = crate::auth::resolve_request_env(&a, &headers)?;
+
     let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id())
+    set_tenant_context(&mut conn, env_id)
         .await
         .map_err(err_db)?;
 
@@ -343,7 +363,7 @@ pub async fn confirm_setup_intent(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Json<SetupIntent>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -352,8 +372,12 @@ pub async fn confirm_setup_intent(
     )
     .await?;
 
+    // The tenant this request is for: the caller's own env, or the tenant a
+    // service caller names on the platform tenancy contract.
+    let env_id = crate::auth::resolve_request_env(&a, &headers)?;
+
     let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id())
+    set_tenant_context(&mut conn, env_id)
         .await
         .map_err(err_db)?;
 
@@ -364,7 +388,7 @@ pub async fn confirm_setup_intent(
          RETURNING id",
     )
     .bind(id)
-    .bind(a.env_id())
+    .bind(env_id)
     .fetch_optional(&mut *conn)
     .await
     .map_err(err_db)?
