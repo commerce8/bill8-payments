@@ -176,7 +176,7 @@ sequenceDiagram
 
 **Split-at-charge** (`on_behalf_of` + `application_fee_amount`) posts
 one atomic three-leg ledger batch (payer debit, connected credit,
-platform-fee credit - LED-6 rules; Σ legs == charge amount).
+platform-fee credit - rules; Σ legs == charge amount).
 
 ## 2c. SCA challenge handback
 
@@ -377,8 +377,8 @@ graph TD
 
 - External scheme/network certification remains out of scope by
   design; the full certification simulator is driver-gated
-  (`backlog.md` PAY-8). The **test-mode simulation channel** (PAY-11)
-  and the **adapter contract** (PAY-9) are core and not deferred.
+  (`backlog.md`). The **test-mode simulation channel** (PAY-11)
+  and the **adapter contract** are core and not deferred.
 - Per-adapter external channel onboarding (PAY-15) is driver-gated -
   one story per channel, no vendor name in core code paths.
 

@@ -201,7 +201,7 @@ pub async fn create_charge(
     // failure fails the charge with no phantom success (the guarded
     // transition below never fires). A split-at-charge
     // (on_behalf_of + application_fee_amount) posts ONE atomic three-leg
-    // batch (PAY-14 / LED-6).
+    // batch (PAY-14).
     let tx_ref = if req.on_behalf_of.is_some() || req.application_fee_amount.is_some() {
         crate::channels::post_split_to_ledger(&state, env_id, &req, amount)
             .await

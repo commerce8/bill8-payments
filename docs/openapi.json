@@ -385,7 +385,7 @@
         "tags": [
           "payments"
         ],
-        "summary": "`POST /v1/disputes/{id}/resolve` - close a dispute with an outcome\n(PAY-6). A `lost` dispute claws the funds back via a ledger\nreversal transaction (the ONLY money movement) and returns the\ncharge to `succeeded` minus the disputed amount; a `won` dispute\nkeeps the charge as-is. The `under_review → won|lost` transition is\nguarded - resolving twice is a 409, never a second clawback.",
+        "summary": "`POST /v1/disputes/{id}/resolve` - close a dispute with an outcome\n. A `lost` dispute claws the funds back via a ledger\nreversal transaction (the ONLY money movement) and returns the\ncharge to `succeeded` minus the disputed amount; a `won` dispute\nkeeps the charge as-is. The `under_review → won|lost` transition is\nguarded - resolving twice is a 409, never a second clawback.",
         "operationId": "resolve_dispute",
         "requestBody": {
           "content": {
@@ -1578,7 +1578,7 @@
       },
       "SetupIntent": {
         "type": "object",
-        "description": "A setup intent - saving a payment method for later use without a\ncharge (PAY-5). The lifecycle mirrors the payment intent's\nconfirmation phase minus the money movement.",
+        "description": "A setup intent - saving a payment method for later use without a\ncharge. The lifecycle mirrors the payment intent's\nconfirmation phase minus the money movement.",
         "required": [
           "id",
           "env_id",

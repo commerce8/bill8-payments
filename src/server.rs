@@ -92,20 +92,17 @@ pub async fn build_state(core: sentin8::shell::ServiceCore) -> anyhow::Result<ha
     // so the handlers need this map to resolve their identity.
     // Fail-open-with-warning at boot: the bearer path keeps serving while
     // token-free calls fail closed until the next boot.
-    let workload_registry = match sentin8::auth::workload_registry::WorkloadMap::boot_load(
-        "bill8:payments",
-    )
-    .await
-    {
-        Ok(map) => map,
-        Err(e) => {
-            tracing::warn!(
-                error = %e,
-                "payments: workload registry map unavailable at boot - certificate-workload calls fail-closed until next boot"
-            );
-            sentin8::auth::workload_registry::WorkloadMap::boot_load_empty("bill8:payments")
-        }
-    };
+    let workload_registry =
+        match sentin8::auth::workload_registry::WorkloadMap::boot_load("bill8:payments").await {
+            Ok(map) => map,
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "payments: workload registry map unavailable at boot - certificate-workload calls fail-closed until next boot"
+                );
+                sentin8::auth::workload_registry::WorkloadMap::boot_load_empty("bill8:payments")
+            }
+        };
 
     let state = handlers::AppState {
         config: Arc::new(config),
@@ -174,7 +171,7 @@ pub fn routes(router: axum::Router<handlers::AppState>) -> axum::Router<handlers
             axum::routing::post(handlers::channels_admin::sca_handback),
         )
         .route("/v1/methods", get(handlers::channels_admin::method_catalog))
-        // Intents (PAY-5): two-phase confirmation surface.
+        // Intents two-phase confirmation surface.
         .route(
             "/v1/payment-intents",
             get(handlers::intents::list_payment_intents)

@@ -283,7 +283,7 @@ pub async fn post_refund_to_ledger(
     Ok(tx.id)
 }
 /// Post a split-at-charge movement to the ledger via its public API
-/// (PAY-14 / LED-6): ONE atomic batch whose legs sum EXACTLY to the
+/// (PAY-14): ONE atomic batch whose legs sum EXACTLY to the
 /// charge amount - debit the payer's side, credit the connected
 /// account's available balance, credit the platform fee. An over-fee
 /// (fee ≥ amount) is rejected pre-write.

@@ -3,7 +3,7 @@
 // SPDX-FileCopyrightText: Copyright Contributors to the Bill8:Payments
 // SPDX-License-Identifier: Apache-2.0
 
-//! Payment-intent and setup-intent handlers (PAY-5): the two-phase
+//! Payment-intent and setup-intent handlers the two-phase
 //! confirmation surface. An intent reserves nothing - it records the
 //! customer's WILLINGNESS to pay (or to save a method); `confirm` is
 //! the single guarded transition into processing, and the terminal

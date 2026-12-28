@@ -220,7 +220,7 @@ pub struct ResolveDisputeRequest {
 }
 
 /// `POST /v1/disputes/{id}/resolve` - close a dispute with an outcome
-/// (PAY-6). A `lost` dispute claws the funds back via a ledger
+///. A `lost` dispute claws the funds back via a ledger
 /// reversal transaction (the ONLY money movement) and returns the
 /// charge to `succeeded` minus the disputed amount; a `won` dispute
 /// keeps the charge as-is. The `under_review → won|lost` transition is
